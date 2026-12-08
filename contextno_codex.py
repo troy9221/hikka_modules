@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .. import loader, utils
 
-__version__ = (1, 8, 1)
+__version__ = (1, 8, 2)
 
 BOT = "contextno_rf_bot"
 CODEX_TIMEOUTS = {"low": 30, "medium": 55}
@@ -259,6 +259,8 @@ class ContextnoCodexMod(loader.Module):
         self._play_timers = {}
         self._window_timers = {}
         self._window_tasks = set()
+        self._resume_tasks = {}
+        self._unloading = False
         self._config_hook = None
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
@@ -320,16 +322,25 @@ class ContextnoCodexMod(loader.Module):
             self._save_group_rules()
             self.set("play_deadlines", {})
         self._group_rules_changed()
+        for group_id in {rule.split(" | ", 1)[0] for rule in self.config["group_rules"]}:
+            self._schedule_resume(group_id)
 
     async def on_unload(self):
+        self._unloading = True
         for timer in self._play_timers.values():
             timer.cancel()
         self._play_timers.clear()
         for timer in self._window_timers.values():
             timer.cancel()
         self._window_timers.clear()
-        for task in self._window_tasks:
+        tasks = set(self._window_tasks) | set(self._resume_tasks.values())
+        tasks.discard(asyncio.current_task())
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._window_tasks.clear()
+        self._resume_tasks.clear()
         if self._config_hook:
             configurator, original, wrapper = self._config_hook
             if configurator.inline__configure_option is wrapper:
@@ -385,6 +396,14 @@ class ContextnoCodexMod(loader.Module):
         self._arm_window(group_id)
         if not self._is_enabled(group_id):
             self._prune_disabled_rounds()
+            return
+        self._schedule_resume(group_id)
+
+    def _schedule_resume(self, group_id):
+        if self._unloading or not self._is_enabled(group_id):
+            return
+        existing = self._resume_tasks.get(group_id)
+        if existing and not existing.done():
             return
         task = asyncio.create_task(self._resume_group(int(group_id)))
         self._window_tasks.add(task)
@@ -604,7 +623,18 @@ class ContextnoCodexMod(loader.Module):
             return "Автоподбор выключен."
         if not self._is_enabled(group_id):
             return "Жду начала ежедневного окна."
-        return await self._resume_game(chat_id, key)
+        if self._unloading:
+            return "Модуль выгружается."
+        current = asyncio.current_task()
+        existing = self._resume_tasks.get(group_id)
+        if existing and not existing.done():
+            return "Восстановление игры уже выполняется."
+        self._resume_tasks[group_id] = current
+        try:
+            return await self._resume_game(chat_id, key)
+        finally:
+            if self._resume_tasks.get(group_id) is current:
+                self._resume_tasks.pop(group_id, None)
 
     async def _change_group(self, call, group_id, permission, page, back):
         rule = self._group_rule(group_id)
